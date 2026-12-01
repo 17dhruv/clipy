@@ -9,6 +9,8 @@
  *   "it breaks here" and similar, using the provider the user configured.
  */
 import { runWithModelProvider, type ModelProvider } from "./llm.js";
+import { detectFlareSpans, type CursorEvent } from "./generated/keyMomentsCursorContext.js";
+import { FLARE_TRAIL_LEAD_MS } from "./generated/keyMomentsFusion.js";
 import {
   describePlannerError,
   localMomentInput,
@@ -82,15 +84,33 @@ interface EdgeEvent {
   button?: unknown;
 }
 
+function flarePointerSamples(keys: CursorEvent[], moves: Array<{ index: number; time: number }>, durationMs: number): number[] {
+  if (moves.length === 0) return [];
+  const flares = detectFlareSpans(keys);
+  if (flares.length === 0) return [];
+
+  moves.sort((a, b) => a.time - b.time || a.index - b.index);
+  const preferred = new Set<number>();
+  let next = 0;
+  for (const flare of flares) {
+    // Match fusion's frame time and last-sample lookup. A move after the
+    // frame would put the highlight on a different spot.
+    const frameAt = Math.round(Math.min(Math.max(flare.startMs, flare.endMs - FLARE_TRAIL_LEAD_MS), durationMs));
+    while (next < moves.length && moves[next].time <= frameAt) next++;
+    if (next > 0) preferred.add(moves[next - 1].index);
+  }
+  return [...preferred];
+}
+
 /**
  * Button, key and annotation events thinned to `budget` without changing
  * what the gesture rules see: every Control and annotation event, and every
  * non-modifier key press during a Control hold (it makes a chord) with its
- * release, are kept; other key presses and clicks are dropped only as whole
- * down/up pairs.
+ * release, are kept. Flare frame samples take priority over remaining key
+ * presses and clicks, which are dropped only as whole down/up pairs.
  */
-function thinEdges<T>(events: readonly T[], edges: number[], budget: number): number[] {
-  if (edges.length <= budget) return edges;
+function thinEdges<T>(events: readonly T[], edges: number[], flareMoves: number[], budget: number): number[] {
+  if (edges.length + flareMoves.length <= budget) return [...edges, ...flareMoves];
   const at = (i: number) => events[i] as EdgeEvent;
   const time = (i: number) => (typeof at(i).time_ms === "number" ? (at(i).time_ms as number) : 0);
   const ordered = [...edges].sort((a, b) => time(a) - time(b) || a - b);
@@ -138,6 +158,7 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
     }
   }
   if (kept.length >= budget) return evenly(kept, budget);
+  kept.push(...evenly(flareMoves, budget - kept.length));
   const room = budget - kept.length;
   const size = (list: number[][]) => list.reduce((n, u) => n + u.length, 0);
   let count = Math.min(units.length, room);
@@ -150,28 +171,40 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
 }
 
 /**
- * Interactions thinned to `limit`, in their original order: button, key and
- * annotation events first (thinned only when they alone pass the limit, see
- * thinEdges), then scrolls, and pointer moves are thinned evenly into what is
- * left. Within the limit the array comes back unchanged. (A 20 Hz pointer
- * track passes 8000 events in under seven minutes.)
+ * Interactions thinned to `limit`, in their original order. Button, key and
+ * annotation events and the pointer samples needed for flare frames take
+ * priority. Scrolls and other moves are thinned evenly into what is left.
+ * Within the limit the array comes back unchanged.
  */
-export function boundInteractions<T>(events: readonly T[], limit = MAX_PLANNER_INTERACTIONS): T[] {
+export function boundInteractions<T>(events: readonly T[], limit = MAX_PLANNER_INTERACTIONS, durationMs = Infinity): T[] {
   if (events.length <= limit) return events as T[];
-  const kindOf = (e: T) => (e && typeof e === "object" ? (e as { kind?: unknown }).kind : undefined);
   const edges: number[] = [];
   const scrolls: number[] = [];
   const rest: number[] = [];
+  const keys: CursorEvent[] = [];
+  const moves: Array<{ index: number; time: number }> = [];
   events.forEach((e, i) => {
-    const kind = kindOf(e);
+    const event = e && typeof e === "object" ? (e as EdgeEvent & { x?: unknown; y?: unknown }) : undefined;
+    const kind = event?.kind;
     if (typeof kind === "string" && EDGE_KINDS.has(kind)) edges.push(i);
     else if (kind === "scroll") scrolls.push(i);
     else rest.push(i);
+
+    if (typeof event?.time_ms !== "number" || !Number.isFinite(event.time_ms)) return;
+    if ((kind === "key_down" || kind === "key_up") && typeof event.key_code === "number") {
+      keys.push({
+        kind, time_ms: event.time_ms, key_code: event.key_code,
+        x: null, y: null, delta_x: null, delta_y: null, button: null, cursor_type: null, active: null,
+      });
+    } else if (kind === "move" && typeof event.x === "number" && Number.isFinite(event.x) &&
+        typeof event.y === "number" && Number.isFinite(event.y)) {
+      moves.push({ index: i, time: event.time_ms });
+    }
   });
-  const keptEdges = thinEdges(events, edges, limit);
-  const keptScrolls = evenly(scrolls, limit - keptEdges.length);
-  const keptRest = evenly(rest, limit - keptEdges.length - keptScrolls.length);
-  const keep = new Set([...keptEdges, ...keptScrolls, ...keptRest]);
+  const priority = new Set(thinEdges(events, edges, flarePointerSamples(keys, moves, durationMs), limit));
+  const keptScrolls = evenly(scrolls, limit - priority.size);
+  const keptRest = evenly(rest.filter((i) => !priority.has(i)), limit - priority.size - keptScrolls.length);
+  const keep = new Set([...priority, ...keptScrolls, ...keptRest]);
   return events.filter((_e, i) => keep.has(i));
 }
 
@@ -197,7 +230,7 @@ export async function planMoments(input: LocalMomentInput, options: PlanOptions 
   const raw = input as { interactions?: unknown; transcript?: unknown };
   let bounded = input;
   if (Array.isArray(raw.interactions) && raw.interactions.length > MAX_PLANNER_INTERACTIONS) {
-    bounded = { ...bounded, interactions: boundInteractions(input.interactions) };
+    bounded = { ...bounded, interactions: boundInteractions(input.interactions, MAX_PLANNER_INTERACTIONS, input.durationMs) };
   }
   if (Array.isArray(raw.transcript)) {
     bounded = { ...bounded, transcript: input.transcript.map(clipSegment) };
